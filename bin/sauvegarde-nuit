@@ -80,10 +80,34 @@ fi
 
 rm -rf "$TRAVAIL"
 DUREE=$(( $(date +%s) - DEBUT ))
-STATS=$(restic stats --mode raw-data --json latest 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); print(round(d.get("total_size",0)/1048576),"Mo")' 2>/dev/null || echo "?")
-journal "sauvegarde terminée en ${DUREE}s (dépôt : $STATS)"
+# ---------- Taille du dépôt et coût estimé ----------
+# Object Storage Standard OVH (1-AZ, Gravelines) : 0,00000972 € HT par Go-heure (≈ 0,0071 € HT/Go/mois, 730 h)
+PRIX_GO_HEURE_HT=0.00000972
+TVA=1.20
+BUDGET_TTC=2.00          # budget mensuel fixé par Eric (05/12/2026)
+SEUIL_ALERTE=0.80        # tâche Pilotage créée au-delà de 80 % du budget
+OCTETS=$(restic stats --mode raw-data --json 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("total_size",0))' 2>/dev/null || echo 0)
+read -r TAILLE_MO COUT_TTC POURCENT DEPASSE < <(python3 -c "
+o=$OCTETS; go=o/1024**3; ttc=go*$PRIX_GO_HEURE_HT*730*$TVA; pc=ttc/$BUDGET_TTC*100
+print(round(o/1048576), f'{ttc:.3f}', f'{pc:.0f}', 1 if ttc>=$BUDGET_TTC*$SEUIL_ALERTE else 0)")
+COUT_AFF=${COUT_TTC/./,}
+journal "sauvegarde terminée en ${DUREE}s (dépôt : ${TAILLE_MO} Mo, coût estimé ${COUT_AFF} € TTC/mois, ${POURCENT} % du budget de ${BUDGET_TTC/./,} €)"
+if [ "$DEPASSE" = 1 ]; then
+  journal "ATTENTION : coût estimé au-delà de 80 % du budget"
+  docker exec -i pilotage python3 - "$TAILLE_MO" "$COUT_AFF" "$POURCENT" <<'PY' || journal "tâche Pilotage non créée"
+import json, sys, urllib.request
+taille, cout, pc = sys.argv[1:4]
+titre = "Sauvegardes S3 : budget de 2 € TTC/mois bientôt atteint"
+ouvertes = json.load(urllib.request.urlopen("http://localhost:8000/api/tasks"))
+if not any(t["title"] == titre for t in ouvertes):
+    body = {"title": titre, "detail": f"Dépôt restic : {taille} Mo, coût estimé {cout} € TTC/mois ({pc} % du budget). Revoir la rétention ou le budget.",
+            "client": "e-delmotte (Eric Delmotte)", "platform": "Sauvegardes", "priority": "Haute"}
+    urllib.request.urlopen(urllib.request.Request("http://localhost:8000/api/tasks", data=json.dumps(body).encode(),
+                           headers={"Content-Type": "application/json"}, method="POST"))
+PY
+fi
 
 # ---------- Signal de bonne fin à Uptime Kuma ----------
 if [ -s /root/secrets/kuma-push-url ]; then
-  curl -fsS -m 20 -o /dev/null "$(cat /root/secrets/kuma-push-url)?status=up&msg=OK%20${DUREE}s&ping=${DUREE}" || journal "signal Kuma non envoyé"
+  curl -fsS -m 20 -o /dev/null "$(cat /root/secrets/kuma-push-url)?status=up&msg=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "OK ${DUREE}s - dépôt ${TAILLE_MO} Mo - ${COUT_AFF} € TTC/mois (${POURCENT} % du budget)")&ping=${DUREE}" || journal "signal Kuma non envoyé"
 fi
